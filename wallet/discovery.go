@@ -831,8 +831,8 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 						}
 						w.addressBuffers[acct] = &bip0044AccountData{
 							xpub:        xpub,
-							albExternal: addressBuffer{branchXpub: extKey},
-							albInternal: addressBuffer{branchXpub: intKey},
+							albExternal: addressBuffer{branchXpub: extKey, lastUsed: ^uint32(0)},
+							albInternal: addressBuffer{branchXpub: intKey, lastUsed: ^uint32(0)},
 						}
 					}
 				}
@@ -970,8 +970,9 @@ func (w *Wallet) DiscoverActiveAddresses(ctx context.Context, n NetworkBackend, 
 	// all filters after its discovery.  The wallet may have changed its
 	// backend since the discovery began, so n is not used.  The offline
 	// backend has no filter to load.
-	if n, err := w.NetworkBackend(); err == nil && n != (OfflineNetworkBackend{}) {
-		_, err := w.watchHDAddrs(ctx, false, n)
+	network, err := w.NetworkBackend()
+	if _, offline := network.(OfflineNetworkBackend); err == nil && !offline {
+		_, err := w.watchHDAddrs(ctx, false, network)
 		if err == nil {
 			err = ctx.Err()
 		}

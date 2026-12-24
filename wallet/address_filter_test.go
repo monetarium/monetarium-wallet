@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
+	"github.com/monetarium/monetarium-node/dcrec/secp256k1"
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
@@ -1855,6 +1857,123 @@ func TestNewAccountFilterLoad(t *testing.T) {
 	}
 }
 
+// TestAccountDuringFilterLoad ensures that the first address of an account which
+// is recorded while all filters are loaded, after the load read the accounts from
+// the database, is not skipped, and is watched by the backend of that load.
+func TestAccountDuringFilterLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		add  func(context.Context, *testing.T, *Wallet) uint32
+	}{
+		{"new", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			account, err := w.NextAccount(ctx, "new")
+			if err != nil {
+				t.Error(err)
+			}
+			return account
+		}},
+		{"imported", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			return importXpub(ctx, t, w, 1)
+		}},
+		{"voting", func(ctx context.Context, t *testing.T, w *Wallet) uint32 {
+			account, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+			if err != nil {
+				t.Error(err)
+			}
+			return account
+		}},
+	} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, backend replaced %v", tc.name, replaced), func(t *testing.T) {
+				ctx := context.Background()
+				w, teardown := addressLockWallet(ctx, t)
+				defer teardown()
+				w.accountGapLimit = 1 // allow one account without history
+				network := &batchNetwork{}
+				w.SetNetworkBackend(network)
+				if replaced {
+					network = &batchNetwork{}
+				}
+
+				var account uint32
+				var once sync.Once
+				db := w.db
+				w.db = hookDB{db, func() {
+					once.Do(func() {
+						w.db = db
+						account = tc.add(ctx, t, w)
+					})
+				}, func() {}}
+				if err := w.LoadActiveDataFilters(ctx, network, true); err != nil {
+					t.Fatal(err)
+				}
+				w.SetNetworkBackend(network)
+				if account == 0 {
+					t.Fatal("no account was added during the load")
+				}
+				ad := w.addressBuffers[account]
+				for _, r := range []watchedRange{ad.albExternal.watched, ad.albInternal.watched} {
+					if r.first != 0 || r.end != w.gapLimit {
+						t.Errorf("loaded children %d to %d, want 0 to %d", r.first, r.end, w.gapLimit)
+					}
+				}
+
+				// A voting account returns no addresses to requests.
+				for _, branch := range []uint32{udb.ExternalBranch, udb.InternalBranch} {
+					addr, err := w.nextAddress(ctx, "", nil, nil, "", account, branch)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if child := childOf(t, w, addr); child != 0 {
+						t.Errorf("the first address is child %d, want 0", child)
+					}
+					if !network.watches(addr) {
+						t.Errorf("returned %v without watching it", addr)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestDeriveErrorFilterLoad ensures that a load of all filters which fails to
+// derive an address returns that error only after the call to the network backend
+// has ended, and leaves no goroutine behind.
+func TestDeriveErrorFilterLoad(t *testing.T) {
+	ctx := context.Background()
+	w, teardown := addressLockWallet(ctx, t)
+	defer teardown()
+	var loading atomic.Int32
+	network := &batchNetwork{load: func(ctx context.Context, _ int) error {
+		loading.Add(1)
+		defer loading.Add(-1)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	// The external branch of the account is loaded before this one.
+	w.addressBuffers[0].albInternal.branchXpub.Zero()
+
+	err := w.LoadActiveDataFilters(ctx, network, true)
+	if !errors.Is(err, secp256k1.ErrPubKeyInvalidLen) {
+		t.Errorf("error %v, want %v", err, secp256k1.ErrPubKeyInvalidLen)
+	}
+	if loading.Load() != 0 {
+		t.Error("returned before the call to the network backend ended")
+	}
+	if network.calls != 1 {
+		t.Errorf("%d calls to the network backend, want 1", network.calls)
+	}
+	buf := make([]byte, 1<<20)
+	for end := time.Now().Add(10 * time.Second); ; runtime.Gosched() {
+		if !bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("watchHDAddrs.func")) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("a goroutine of the load never ends")
+		}
+	}
+}
+
 // TestImportedAccountFilterLoad ensures that both branches of an imported voting
 // account are watched after the next block, since the import loads only one, and
 // that a request on an imported xpub account returns a watched address.
@@ -1904,6 +2023,65 @@ func TestImportedAccountFilterLoad(t *testing.T) {
 				t.Errorf("child %d of branch %d is not watched", child, branch)
 			}
 		}
+	}
+}
+
+// votingKey returns the key of an account to import as a voting account.
+func votingKey(t *testing.T, w *Wallet) *hdkeychain.ExtendedKey {
+	t.Helper()
+	key, err := hdkeychain.NewMaster(bytes.Repeat([]byte{7}, hdkeychain.RecommendedSeedLen), w.chainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// TestFailedVotingImport ensures that the import of a voting account whose
+// addresses the network backend fails to load returns the error and records no
+// account: a discovery still works, and so does repeating the import.  Another
+// import under the same name is refused.
+func TestFailedVotingImport(t *testing.T) {
+	ctx := context.Background()
+	w, used, _ := discoveryWallet(ctx, t)
+	n := runningWallet(ctx, t, w, used)
+	discover := func() {
+		t.Helper()
+		err := w.DiscoverActiveAddresses(ctx, n, &w.chainParams.GenesisHash, false, w.GapLimit())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n.err = errors.New("filter load")
+	_, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if !errors.Is(err, n.err) {
+		t.Fatalf("import with a failing filter load: %v, want %v", err, n.err)
+	}
+	if account, err := w.AccountNumber(ctx, "voting"); !errors.Is(err, errors.NotExist) {
+		t.Fatalf("the failed import recorded account %d (error %v)", account, err)
+	}
+	n.err = nil
+	discover()
+
+	account, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for child := range w.gapLimit {
+		addr, err := w.AddressAtIdx(ctx, account, udb.ExternalBranch, child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !n.watched[addr.String()] {
+			t.Errorf("external child %d is not watched", child)
+		}
+	}
+	discover()
+
+	// The database refuses the same name again.
+	refused, err := w.ImportVotingAccount(ctx, votingKey(t, w), []byte("voting"), "voting")
+	if !errors.Is(err, errors.Exist) {
+		t.Errorf("import under a taken name: account %d, error %v, want %v", refused, err, errors.Exist)
 	}
 }
 

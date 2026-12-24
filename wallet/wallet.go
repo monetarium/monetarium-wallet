@@ -1589,7 +1589,13 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	var hdBranches []hdBranch
 	w.addressBuffersMu.Lock()
 	for acct, ad := range w.addressBuffers {
-		hd := hdAccounts[acct]
+		hd, ok := hdAccounts[acct]
+		if !ok {
+			// The account was recorded after the read above, or is not
+			// yet, so none of its addresses are known to be used.
+			const none = ^uint32(0)
+			hd = hdAccount{none, none, none, none}
+		}
 
 		// Update the in-memory address tracking with the latest last
 		// used index retreived from the db.
@@ -1675,6 +1681,8 @@ func (w *Wallet) watchHDAddrs(ctx context.Context, firstWatch bool, n NetworkBac
 	}
 	close(watchAddrs)
 	if deriveError != nil {
+		cancel()
+		<-watchError // the goroutine above has ended
 		return 0, deriveError
 	}
 	err = <-watchError
@@ -4972,19 +4980,6 @@ func votingXprivFromSeed(seed []byte, params *chaincfg.Params) (*hdkeychain.Exte
 func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.ExtendedKey,
 	passphrase []byte, name string) (uint32, error) {
 	const op errors.Op = "wallet.ImportVotingAccount"
-	var accountN uint32
-	err := walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
-		var err error
-		accountN, err = w.manager.ImportVotingAccount(dbtx, xpriv, passphrase, name)
-		if err != nil {
-			return err
-		}
-		return err
-	})
-	if err != nil {
-		return 0, errors.E(op, err)
-	}
-
 	xpub := xpriv.Neuter()
 
 	extKey, intKey, err := deriveBranches(xpub)
@@ -4992,6 +4987,7 @@ func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.Exte
 		return 0, errors.E(op, err)
 	}
 
+	// Load the addresses first, so that a failed load records no account.
 	// Internal addresses are used in signing messages and are not expected
 	// to be found used on chain.
 	if n, err := w.NetworkBackend(); err == nil {
@@ -5003,6 +4999,19 @@ func (w *Wallet) ImportVotingAccount(ctx context.Context, xpriv *hdkeychain.Exte
 		if err != nil {
 			return 0, errors.E(op, err)
 		}
+	}
+
+	var accountN uint32
+	err = walletdb.Update(ctx, w.db, func(dbtx walletdb.ReadWriteTx) error {
+		var err error
+		accountN, err = w.manager.ImportVotingAccount(dbtx, xpriv, passphrase, name)
+		if err != nil {
+			return err
+		}
+		return err
+	})
+	if err != nil {
+		return 0, errors.E(op, err)
 	}
 
 	defer w.addressBuffersMu.Unlock()
